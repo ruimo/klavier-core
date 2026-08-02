@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use fasteval::{self, Compiler, Evaler};
 use crate::expr::fasteval::eval_compiled_ref;
+use crate::ctrl_chg::CtrlChg;
 use crate::note::Note;
 
 #[derive(Debug)]
@@ -28,6 +29,16 @@ impl Expr {
     map.insert("vt3", note.velocity_trimmer.value(3) as f64); // velocity trimmer 3
     map.insert("vt", note.velocity_trimmer.sum() as f64); // sum of velocity trimmers
     
+    #[allow(unexpected_cfgs)]
+    let val: f64 = eval_compiled_ref!(&self.compiled, &self.slab, &mut map);
+
+    Ok(val != 0.)
+  }
+
+  pub fn evaluate_ctrl_chg(&self, ctrl_chg: &CtrlChg) -> Result<bool, fasteval::Error>{
+    let mut map: BTreeMap<&str, f64> = BTreeMap::new();
+    map.insert("v", ctrl_chg.velocity.as_u8() as f64); // control value
+
     #[allow(unexpected_cfgs)]
     let val: f64 = eval_compiled_ref!(&self.compiled, &self.slab, &mut map);
 
@@ -68,5 +79,22 @@ mod tests {
     assert!(expr4.evaluate_note(&note1).unwrap());
 
     assert_eq!(Expr::new("foo <= 20").unwrap().evaluate_note(&note1), Err(fasteval::Error::Undefined("foo".to_owned())));
+  }
+
+  #[test]
+  fn eval_ctrl_chg_value() {
+    use crate::channel::Channel;
+    use crate::ctrl_chg::CtrlChg;
+
+    let expr: Expr = Expr::new("v == 127").unwrap();
+    let on = CtrlChg::new(100, Velocity::new(127), Channel::new(0));
+    let off = CtrlChg::new(200, Velocity::new(0), Channel::new(0));
+
+    assert!(expr.evaluate_ctrl_chg(&on).unwrap());
+    assert!(!expr.evaluate_ctrl_chg(&off).unwrap());
+
+    let expr_zero: Expr = Expr::new("v == 0").unwrap();
+    assert!(!expr_zero.evaluate_ctrl_chg(&on).unwrap());
+    assert!(expr_zero.evaluate_ctrl_chg(&off).unwrap());
   }
 }
