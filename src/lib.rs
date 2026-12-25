@@ -30,3 +30,4 @@ pub mod text_input;
 pub mod exported_project;
 pub mod expr;
 pub mod midi_events;
+pub mod note_collision;

@@ -38,6 +38,26 @@ pub enum MidiSrc {
 }
 
 impl MidiSrc {
+    /// Iterates events at one exact tick in playback order: Note Off, Note On,
+    /// then Control Change. Zero-velocity Note On is treated as Note Off.
+    /// Original order within each group is preserved without allocating.
+    /// Do not combine distinct ticks before calling this, even if cycle rounding
+    /// maps those ticks to the same cycle.
+    pub fn in_playback_order(events: &[Self]) -> impl Iterator<Item = &Self> {
+        (0..3).flat_map(move |priority| {
+            events.iter().filter(move |event| event.playback_priority() == priority)
+        })
+    }
+
+    fn playback_priority(&self) -> u8 {
+        match self {
+            Self::NoteOff { .. } => 0,
+            Self::NoteOn { velocity, .. } if velocity.as_u8() == 0 => 0,
+            Self::NoteOn { .. } => 1,
+            Self::CtrlChg { .. } => 2,
+        }
+    }
+
     /// Renders this MIDI event to raw MIDI bytes.
     ///
     /// # Arguments
@@ -291,7 +311,7 @@ impl MidiEvents {
 
         for (tick, events) in self.events.iter() {
             let c = Self::accum_tick_to_cycle(&cycles_by_tick, *tick, sampling_rate, ticks_per_quarter);
-            for e in events.iter() {
+            for e in MidiSrc::in_playback_order(events) {
                 let mut midi = vec![];
                 e.render_to(&mut midi);
 
@@ -322,16 +342,42 @@ impl MidiEvents {
 //    }
 }
 
-struct MidiReporter {
+pub(crate) struct MidiReporter {
     key: Key,
     accidental: HashMap<(Solfa, Octave), SharpFlat>,
 }
 
 impl MidiReporter {
-    fn new(key: Key) -> Self {
+    pub(crate) fn new(key: Key) -> Self {
         Self {
             key,
             accidental: HashMap::new(),
+        }
+    }
+    
+    /// Resolves the actual pitch of a note, considering accidentals and key signature.
+    /// This is the same logic used in `on_note` but returns only the pitch.
+    pub(crate) fn resolve_pitch(&mut self, note: &Note) -> Pitch {
+        let base_pitch = note.pitch;
+        let sharp_flat = base_pitch.sharp_flat();
+
+        if sharp_flat == SharpFlat::Null {
+            match self
+                .accidental
+                .get(&(base_pitch.solfa(), base_pitch.octave()))
+            {
+                None => base_pitch.apply_key(self.key).unwrap_or(base_pitch),
+                Some(sharp_flat) => {
+                    Pitch::value_of(base_pitch.solfa(), base_pitch.octave(), *sharp_flat)
+                        .unwrap_or(base_pitch)
+                }
+            }
+        } else {
+            self.accidental.insert(
+                (base_pitch.solfa(), base_pitch.octave()),
+                base_pitch.sharp_flat(),
+            );
+            base_pitch
         }
     }
 
@@ -410,7 +456,7 @@ impl MidiReporter {
     }
 }
 
-fn create_key_table(
+pub(crate) fn create_key_table(
   top_key: Key,
   bar_repo: &Store<u32, Bar, ModelChangeMetadata>,
 ) -> Store<u32, Key, ()> {
@@ -600,6 +646,52 @@ mod tests {
     use klavier_helper::{bag_store::BagStore, store::Store};
     use super::create_midi_events;
     use crate::{bar::{Bar, Repeat, RepeatSet}, duration::Duration, key::Key, midi_events::MidiSrc, note::Note, octave::Octave, pitch::Pitch, project::ModelChangeMetadata, repeat_set, rhythm::Rhythm, sharp_flat::SharpFlat, solfa::Solfa, tempo::{Tempo, TempoValue}, trimmer::Trimmer, velocity::Velocity};
+
+    #[test]
+    fn playback_groups_note_offs_before_note_ons_and_controls_at_each_tick() {
+        use crate::{channel::Channel, repeat::Chunk};
+        use super::MidiEvents;
+
+        let mut events = MidiEvents::new(&[Chunk::new(0, u32::MAX)]);
+        let channel = Channel::default();
+        let pitch = Pitch::new(Solfa::C, Octave::Oct3, SharpFlat::Null);
+        let on = |solfa| MidiSrc::NoteOn {
+            channel, pitch: Pitch::new(solfa, Octave::Oct3, SharpFlat::Null),
+            velocity: Velocity::new(90),
+        };
+        // Deliberately interleave every event class, including a same-pitch retrigger.
+        events.add_midi_event(120, MidiSrc::CtrlChg { channel, number: 64, velocity: Velocity::new(127) });
+        events.add_midi_event(120, on(Solfa::C));
+        events.add_midi_event(120, MidiSrc::NoteOff { channel, pitch });
+        events.add_midi_event(120, MidiSrc::CtrlChg { channel, number: 67, velocity: Velocity::new(63) });
+        events.add_midi_event(120, on(Solfa::E));
+        events.add_midi_event(120, MidiSrc::NoteOn {
+            channel, pitch: Pitch::new(Solfa::G, Octave::Oct3, SharpFlat::Null), velocity: Velocity::new(0),
+        });
+        let cycles = events.cycles_by_accum_tick(1_000_000, 240);
+        let data = events.to_play_data(cycles, 1_000_000, 240);
+        assert_eq!(data.midi_data[0].1, vec![
+            vec![0x90, 60, 0], vec![0x90, 67, 0],
+            vec![0x90, 60, 90], vec![0x90, 64, 90],
+            vec![0xB0, 64, 127], vec![0xB0, 67, 63],
+        ]);
+    }
+
+    #[test]
+    fn playback_order_does_not_reorder_distinct_ticks_rounded_to_the_same_cycle() {
+        use crate::{channel::Channel, repeat::Chunk};
+        use super::MidiEvents;
+
+        let mut events = MidiEvents::new(&[Chunk::new(0, u32::MAX)]);
+        let channel = Channel::default();
+        let pitch = Pitch::default();
+        events.add_midi_event(1, MidiSrc::NoteOn { channel, pitch, velocity: Velocity::new(90) });
+        events.add_midi_event(2, MidiSrc::NoteOff { channel, pitch });
+        let cycles = events.cycles_by_accum_tick(1, 240);
+        let data = events.to_play_data(cycles, 1, 240);
+        assert_eq!(data.midi_data.len(), 1);
+        assert_eq!(data.midi_data[0].1, vec![vec![0x90, pitch.value(), 90], vec![0x90, pitch.value(), 0]]);
+    }
 
     #[test]
     fn empty() {

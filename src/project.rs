@@ -14,6 +14,8 @@ use crate::key::Key;
 use crate::location::Location;
 use crate::models::{Models, ModelChanges};
 use crate::note::Note;
+use crate::note_collision::{NoteCollision, find_all_collisions};
+use crate::pitch::Pitch;
 use crate::rhythm::Rhythm;
 use crate::tempo::{TempoValue, Tempo};
 use crate::tuple;
@@ -557,6 +559,8 @@ pub trait Project {
     fn tempo_repo(&self) -> &Store<u32, Tempo, ModelChangeMetadata>;
     fn soft_repo(&self) -> &Store<u32, CtrlChg, ModelChangeMetadata>;
     fn dumper_repo(&self) -> &Store<u32, CtrlChg, ModelChangeMetadata>;
+    fn find_first_note_collision(&self) -> Option<NoteCollision>;
+    fn find_all_note_collisions(&self) -> Vec<NoteCollision>;
 }
 
 impl Project for SqliteUndoStore::<ProjectCmd, ProjectImpl, ProjectCmdErr> {
@@ -919,7 +923,77 @@ impl Project for SqliteUndoStore::<ProjectCmd, ProjectImpl, ProjectCmdErr> {
     fn dumper_repo(&self) -> &Store<u32, CtrlChg, ModelChangeMetadata> {
         self.model().dumper_repo()
     }
-}   
+
+    fn find_first_note_collision(&self) -> Option<NoteCollision> {
+        use crate::midi_events::MidiReporter;
+        use klavier_helper::sliding;
+
+        let notes: Vec<Note> = self.note_repo()
+            .iter()
+            .map(|(_, note)| (**note).clone())
+            .collect();
+
+        // Create key table for the entire project
+        let key_table = crate::midi_events::create_key_table(self.key(), self.bar_repo());
+
+        // Iterate through bars and track accidentals
+        let bar_repo = self.bar_repo();
+        let mut bar_itr = bar_repo.iter().peekable();
+
+        for (bar_from, bar_to) in sliding(&mut bar_itr) {
+            let mut key = *key_table
+                .just_before(bar_from.0)
+                .next()
+                .map(|(_tick, key)| key)
+                .unwrap_or(&self.key());
+
+            if let Some(new_key) = bar_from.1.key {
+                key = new_key;
+            }
+
+            let mut midi_reporter = MidiReporter::new(key);
+
+            let bar_notes: Vec<(&Note, Pitch)> = notes.iter()
+                .filter(|note| bar_from.0 <= note.base_start_tick && note.base_start_tick < bar_to.0)
+                .map(|note| (note, midi_reporter.resolve_pitch(note)))
+                .collect();
+
+            if let Some(collision) = first_collision_in_bar(&bar_notes) {
+                return Some(collision);
+            }
+        }
+
+        None
+    }
+
+    fn find_all_note_collisions(&self) -> Vec<NoteCollision> {
+        let notes: Vec<Note> = self.note_repo()
+            .iter()
+            .map(|(_, note)| (**note).clone())
+            .collect();
+        find_all_collisions(&notes)
+    }
+}
+
+fn first_collision_in_bar(notes: &[(&Note, Pitch)]) -> Option<NoteCollision> {
+    for (index, &(note0, pitch0)) in notes.iter().enumerate() {
+        let note0_end = note0.start_tick() + note0.tick_len();
+
+        for &(note1, pitch1) in &notes[index + 1..] {
+            if note1.start_tick() >= note0_end {
+                break;
+            }
+
+            if crate::note_collision::is_collision(note0, note1, Some(pitch0), Some(pitch1)) {
+                return Some(NoteCollision {
+                    note0: note0.clone(),
+                    note1: note1.clone(),
+                });
+            }
+        }
+    }
+    None
+}
 
 pub type ProjectStore = SqliteUndoStore<ProjectCmd, ProjectImpl, ProjectCmdErr>;
 
@@ -1767,5 +1841,132 @@ mod tests {
         let store2 = SqliteUndoStore::<ProjectCmd, ProjectImpl, ProjectCmdErr>::open(dir.clone(), undo_store::Options::new().with_undo_limit(10)).unwrap();
         assert_eq!(store2.model().note_repo().len(), 2);
         assert_eq!(store2.model().tempo_repo().len(), 20);
+    }
+
+    #[test]
+    fn test_collision_with_accidentals_within_bar() {
+        use tempfile::tempdir;
+        
+        let mut dir = tempdir().unwrap().as_ref().to_path_buf();
+        dir.push("project");
+        let mut store = SqliteUndoStore::<ProjectCmd, ProjectImpl, ProjectCmdErr>::open(dir.clone(), undo_store::Options::new()).unwrap();
+        
+        // Add a bar at tick 0
+        let bar = Bar::new(0, None, None, RepeatSet::EMPTY);
+        store.add_bar(bar, false);
+        
+        // First note: C# at tick 100
+        let note1 = Note {
+            base_start_tick: 100,
+            pitch: Pitch::new(Solfa::C, Octave::Oct4, SharpFlat::Sharp),
+            duration: Duration::new(Numerator::Quarter, Denominator::from_value(2).unwrap(), Dots::ZERO),
+            channel: Channel::new(0),
+            base_velocity: Velocity::new(100),
+            ..Default::default()
+        };
+        
+        // Second note: C (no accidental) at tick 200 - should be C# due to previous accidental
+        let note2 = Note {
+            base_start_tick: 200,
+            pitch: Pitch::new(Solfa::C, Octave::Oct4, SharpFlat::Null),
+            duration: Duration::new(Numerator::Quarter, Denominator::from_value(2).unwrap(), Dots::ZERO),
+            channel: Channel::new(0),
+            base_velocity: Velocity::new(100),
+            ..Default::default()
+        };
+        
+        store.add_note(note1.clone(), false);
+        store.add_note(note2.clone(), false);
+        
+        // These should collide because note2 inherits the sharp from note1
+        let collision = store.find_first_note_collision();
+        assert!(collision.is_some(), "Expected collision between C# and C (inherited sharp) within same bar");
+    }
+
+    #[test]
+    fn test_no_collision_with_accidentals_across_bars() {
+        use tempfile::tempdir;
+        
+        let mut dir = tempdir().unwrap().as_ref().to_path_buf();
+        dir.push("project");
+        let mut store = SqliteUndoStore::<ProjectCmd, ProjectImpl, ProjectCmdErr>::open(dir.clone(), undo_store::Options::new()).unwrap();
+        
+        // Add bars
+        let bar1 = Bar::new(0, None, None, RepeatSet::EMPTY);
+        let bar2 = Bar::new(1920, None, None, RepeatSet::EMPTY); // Next bar at 1920 ticks (4/4 time)
+        store.add_bar(bar1, false);
+        store.add_bar(bar2, false);
+        
+        // First note: C# in first bar at tick 100
+        let note1 = Note {
+            base_start_tick: 100,
+            pitch: Pitch::new(Solfa::C, Octave::Oct4, SharpFlat::Sharp),
+            duration: Duration::new(Numerator::Quarter, Denominator::from_value(2).unwrap(), Dots::ZERO),
+            channel: Channel::new(0),
+            base_velocity: Velocity::new(100),
+            ..Default::default()
+        };
+        
+        // Second note: C (no accidental) in second bar at tick 2000
+        // Should be C natural because accidentals reset at bar lines
+        let note2 = Note {
+            base_start_tick: 2000,
+            pitch: Pitch::new(Solfa::C, Octave::Oct4, SharpFlat::Null),
+            duration: Duration::new(Numerator::Quarter, Denominator::from_value(2).unwrap(), Dots::ZERO),
+            channel: Channel::new(0),
+            base_velocity: Velocity::new(100),
+            ..Default::default()
+        };
+        
+        store.add_note(note1.clone(), false);
+        store.add_note(note2.clone(), false);
+        
+        // These should NOT collide because accidentals reset at bar lines
+        // note1 is C# (61), note2 is C natural (60)
+        let collision = store.find_first_note_collision();
+        assert!(collision.is_none(), "Expected no collision: C# in bar 1 and C natural in bar 2 (accidental reset at bar line)");
+    }
+
+    #[test]
+    fn test_collision_with_natural_canceling_key_signature() {
+        use tempfile::tempdir;
+        
+        let mut dir = tempdir().unwrap().as_ref().to_path_buf();
+        dir.push("project");
+        let mut store = SqliteUndoStore::<ProjectCmd, ProjectImpl, ProjectCmdErr>::open(dir.clone(), undo_store::Options::new()).unwrap();
+        
+        // Set key signature to F# (1 sharp)
+        store.set_key(Key::SHARP_1);
+        
+        // Add a bar
+        let bar = Bar::new(0, None, None, RepeatSet::EMPTY);
+        store.add_bar(bar, false);
+        
+        // First note: F natural (cancels key signature) at tick 100
+        let note1 = Note {
+            base_start_tick: 100,
+            pitch: Pitch::new(Solfa::F, Octave::Oct4, SharpFlat::Natural),
+            duration: Duration::new(Numerator::Quarter, Denominator::from_value(2).unwrap(), Dots::ZERO),
+            channel: Channel::new(0),
+            base_velocity: Velocity::new(100),
+            ..Default::default()
+        };
+        
+        // Second note: F (no accidental) at tick 200 - should be F natural due to previous natural
+        let note2 = Note {
+            base_start_tick: 200,
+            pitch: Pitch::new(Solfa::F, Octave::Oct4, SharpFlat::Null),
+            duration: Duration::new(Numerator::Quarter, Denominator::from_value(2).unwrap(), Dots::ZERO),
+            channel: Channel::new(0),
+            base_velocity: Velocity::new(100),
+            ..Default::default()
+        };
+        
+        store.add_note(note1.clone(), false);
+        store.add_note(note2.clone(), false);
+        
+        // These should collide because note2 inherits the natural from note1
+        let collision = store.find_first_note_collision();
+        assert!(collision.is_some(), "Expected collision between F natural and F (inherited natural) within same bar");
     }
 }
