@@ -23,3 +23,10 @@ Insertion order is preserved within each group. Distinct ticks keep chronologica
 order even when cycle conversion rounds them to the same cycle. The shared
 `MidiSrc::in_playback_order` iterator also lets diagnostics label messages in
 exactly the same order as playback. Ordering is prepared before real-time sending.
+
+## Checks before release
+
+```sh
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+```

@@ -180,16 +180,16 @@ impl Trimmer {
     /// assert_eq!(adjusted.sum(), 106); // 100 + 1 + 2 + 3
     /// ```
     pub fn added(mut self, mut tick: i32) -> Self {
-        for i in 0..4 {
-            let t: i32 = self.values[i] as i32 + tick;
+        for value in &mut self.values {
+            let t = i32::from(*value) + tick;
             if (i16::MAX as i32) < t {
                 tick = t - i16::MAX as i32;
-                self.values[i] = i16::MAX;
+                *value = i16::MAX;
             } else if t < (i16::MIN as i32) {
                 tick = t - i16::MIN as i32;
-                self.values[i] = i16::MIN;
+                *value = i16::MIN;
             } else {
-                self.values[i] = t as i16;
+                *value = t as i16;
                 break;
             }
         }

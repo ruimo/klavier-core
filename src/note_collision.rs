@@ -145,15 +145,11 @@ pub fn is_collision(note0: &Note, note1: &Note, pitch0: Option<crate::pitch::Pit
 /// assert_eq!(c.note1, note1);
 /// ```
 pub fn find_first_collision(notes: &[Note]) -> Option<NoteCollision> {
-    for i in 0..notes.len() {
-        let note0 = &notes[i];
+    for (index, note0) in notes.iter().enumerate() {
         let note0_end = note0.start_tick() + note0.tick_len();
-        
-        for j in (i + 1)..notes.len() {
-            let note1 = &notes[j];
-            
-            // note1のstart_tickがnote0の終了時刻以降なら、これ以降の音符とは衝突しない
-            // （音符がstart_tickでソートされているため）
+
+        for note1 in &notes[index + 1..] {
+            // Notes are sorted by start tick, so no later note can overlap.
             if note1.start_tick() >= note0_end {
                 break;
             }
@@ -224,15 +220,11 @@ pub fn find_first_collision(notes: &[Note]) -> Option<NoteCollision> {
 pub fn find_all_collisions(notes: &[Note]) -> Vec<NoteCollision> {
     let mut collisions = Vec::new();
 
-    for i in 0..notes.len() {
-        let note0 = &notes[i];
+    for (index, note0) in notes.iter().enumerate() {
         let note0_end = note0.start_tick() + note0.duration.tick_length();
-        
-        for j in (i + 1)..notes.len() {
-            let note1 = &notes[j];
-            
-            // note1のstart_tickがnote0の終了時刻以降なら、これ以降の音符とは衝突しない
-            // （音符がstart_tickでソートされているため）
+
+        for note1 in &notes[index + 1..] {
+            // Notes are sorted by start tick, so no later note can overlap.
             if note1.start_tick() >= note0_end {
                 break;
             }
@@ -380,7 +372,7 @@ pub fn resolve_note_collision(notes: &[Note]) -> Result<Note, &'static str> {
     };
     
     // Clamp to valid PercentU16 range (0-2000, representing 0.0-2.0)
-    let rate3_internal = rate3_internal.max(0).min(2000) as u16;
+    let rate3_internal = rate3_internal.clamp(0, 2000) as u16;
     let rate3 = crate::percent::PercentU16::from_value(rate3_internal);
     
     // Create new RateTrimmer with the adjusted 4th value
